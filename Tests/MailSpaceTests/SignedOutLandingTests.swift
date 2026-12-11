@@ -24,12 +24,17 @@ final class SignedOutLandingTests: XCTestCase {
     private struct Tab {
         let view: AccountView
         var state = SignedOutLanding.State()
+        var now = Date(timeIntervalSinceReferenceDate: 0)
 
         init(_ view: AccountView) { self.view = view }
 
         mutating func navigate(to url: URL, type: WKNavigationType = .other) -> SignedOutLanding.Step {
             let routed = LinkRouter.destination(for: url, isMainFrameTarget: true, isSSOEscorted: false)
-            return SignedOutLanding.decide(&state, requested: url, navigationType: type, view: view, routed: routed)
+            return SignedOutLanding.decide(&state, requested: url, navigationType: type, view: view, routed: routed, now: now)
+        }
+
+        mutating func wait(_ seconds: TimeInterval) {
+            now += seconds
         }
 
         mutating func started() {
@@ -181,6 +186,7 @@ final class SignedOutLandingTests: XCTestCase {
         var tab = Tab(.mail)
         XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
         XCTAssertEqual(tab.load([mailSignIn, landing]), .route(.openExternally(landing)))
+        tab.wait(SignedOutLanding.rescueSpacing)
         XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
     }
 
@@ -196,13 +202,73 @@ final class SignedOutLandingTests: XCTestCase {
             url("https://mail.google.com/mail/u/0/")
         ]), .route(.allowInApp))
         XCTAssertFalse(tab.state.spent)
+        tab.wait(SignedOutLanding.rescueSpacing)
         XCTAssertEqual(tab.load([
             url("https://accounts.google.com/ServiceLogin?service=mail&passive=true"),
             landing
         ]), .rescue(mailSignIn))
     }
 
+    /// A Google that commits the signed-in surface and bounces again each
+    /// time re-arms the rescue every cycle; the spacing keeps that from
+    /// spinning (review 2026-12-11).
+    func testARescueReArmedWithinTheSpacingFallsBackToTheBrowser() {
+        let landing = url("https://www.google.com/gmail/about/")
+        var tab = Tab(.mail)
+        XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
+        tab.wait(5)
+        XCTAssertEqual(tab.load([mailSignIn, url("https://mail.google.com/mail/u/0/")]), .route(.allowInApp))
+        XCTAssertFalse(tab.state.spent)
+        XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .route(.openExternally(landing)))
+        tab.wait(SignedOutLanding.rescueSpacing)
+        XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
+    }
+
     // MARK: - Chains WebKit started
+
+    /// The app's own `load` is `.other` too, so one decided while a chain is
+    /// in flight looks like a redirect. If WebKit starts it, it is a chain of
+    /// its own, and its bounce is rescued (review 2026-12-11).
+    func testALoadDecidedDuringAChainStartsItsOwnChainWhenWebKitStartsIt() {
+        let landing = url("https://www.google.com/gmail/about/")
+        var tab = Tab(.mail)
+        XCTAssertEqual(tab.navigate(to: url("https://accounts.google.com/v3/signin/identifier")), .route(.allowInApp))
+        tab.started()
+        XCTAssertEqual(tab.navigate(to: url("https://mail.google.com/mail/u/0/")), .route(.allowInApp))
+        tab.started()
+        XCTAssertEqual(tab.state.chain?.start, url("https://mail.google.com/mail/u/0/"))
+        XCTAssertEqual(tab.navigate(to: landing), .rescue(mailSignIn))
+    }
+
+    /// decide, start, rescue, the bounce's `102`, the rescue load's own
+    /// failures, commit: only the bounce's own cancellation is swallowed
+    /// (measured order, `nav-probe` 2026-12-11).
+    func testOnlyTheCancelledBouncesOwnCancellationIsSwallowed() {
+        let bounce = NSObject(), rescueLoad = NSObject()
+        var mark = SignedOutLanding.Bounce<NSObject>()
+        mark.started(bounce)
+        mark.rescued()
+        // Another failure first does not use the mark up.
+        XCTAssertFalse(mark.swallows(rescueLoad, isPolicyCancellation: false))
+        XCTAssertTrue(mark.swallows(bounce, isPolicyCancellation: true))
+        mark.started(rescueLoad)
+        // The rescue load's own policy cancellation (a hand-off) reaches the recycler.
+        XCTAssertFalse(mark.swallows(rescueLoad, isPolicyCancellation: true))
+        XCTAssertFalse(mark.swallows(bounce, isPolicyCancellation: true), "consumed once")
+        XCTAssertFalse(mark.swallows(nil, isPolicyCancellation: true))
+
+        // A real failure of the bounce is forwarded, and ends the mark.
+        var failing = SignedOutLanding.Bounce<NSObject>()
+        failing.started(bounce)
+        failing.rescued()
+        XCTAssertFalse(failing.swallows(bounce, isPolicyCancellation: false))
+        XCTAssertNil(failing.cancelled)
+
+        // No rescue, nothing swallowed.
+        var idle = SignedOutLanding.Bounce<NSObject>()
+        idle.started(bounce)
+        XCTAssertFalse(idle.swallows(bounce, isPolicyCancellation: true))
+    }
 
     /// A same-document navigation is decided but never starts, commits or
     /// fails (measured 2026-12-11). It must not leave a chain that a later
