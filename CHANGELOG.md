@@ -10,6 +10,8 @@ a wrapped line belongs to the bullet above it, here and in the update window.
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-11
+
 ### Fixed
 - **A signed-out tab shows Google's sign-in page instead of opening your
   browser.** On a new Mac, Calendar opened a Google Workspace page in the
