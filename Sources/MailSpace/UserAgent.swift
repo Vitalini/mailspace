@@ -32,7 +32,7 @@ enum UserAgent {
     /// One Safari major behind is still inside Google's current-and-previous
     /// window; two is not. `UserAgentTests` bounds this against whatever Safari
     /// is installed on the machine running the suite, so the bound only bites on
-    /// a Mac kept current — CI on `macos-14` carries an older Safari and passes
+    /// a Mac kept current — a CI image can carry an older Safari and pass
     /// it trivially. A developer's own run is what keeps this constant honest.
     static let fallbackVersion = "26.6"
 
