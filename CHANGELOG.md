@@ -10,6 +10,8 @@ a wrapped line belongs to the bullet above it, here and in the update window.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-11
+
 ### Fixed
 - **A tab that opens before the network is up loads once it is.** After a
   restart, MailSpace could open before the Mac was online and leave its tabs
