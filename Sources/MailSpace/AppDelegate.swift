@@ -153,6 +153,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         navigationPolicy.onNavigationFailed = { [weak self] webView, error in
             self?.tabRecycler.webViewDidFail(webView, error: error)
         }
+        navigationPolicy.viewOf = { [weak self] webView in self?.session(hosting: webView)?.view(for: webView) }
+        // The sign-in page that replaces a signed-out landing is a load like
+        // any other, so it gets the retry ladder too.
+        navigationPolicy.onSignedOutRescue = { [weak self] webView, url in
+            self?.tabRecycler.watchLoad(webView, aimedAt: url)
+        }
         navigationPolicy.onWebViewDiscarded = { [weak self] webView in
             guard let self else { return }
             self.tabRecycler.webViewWasDiscarded(webView)
