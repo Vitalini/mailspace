@@ -19,8 +19,8 @@ final class SignedOutLandingTests: XCTestCase {
     }
 
     /// Replays a tab the way `NavigationPolicy` drives it: `navigate` for every
-    /// main-frame navigation, `ended` when the chain commits, fails or is
-    /// cancelled.
+    /// main-frame navigation (`decidePolicyFor`), `started` when WebKit starts
+    /// the provisional navigation, `committed` when the chain commits.
     private struct Tab {
         let view: AccountView
         var state = SignedOutLanding.State()
@@ -32,19 +32,25 @@ final class SignedOutLandingTests: XCTestCase {
             return SignedOutLanding.decide(&state, requested: url, navigationType: type, view: view, routed: routed)
         }
 
-        mutating func ended() {
-            SignedOutLanding.ended(&state)
+        mutating func started() {
+            SignedOutLanding.started(&state)
+        }
+
+        mutating func committed(at url: URL) {
+            SignedOutLanding.committed(&state, at: url, view: view)
         }
 
         /// A whole load: the first request, then each server redirect, stopping
-        /// at the first hop that does not stay in the tab.
+        /// at the first hop that does not stay in the tab; else it commits on
+        /// the last hop.
         mutating func load(_ urls: [URL], firstType: WKNavigationType = .other) -> SignedOutLanding.Step {
             var step = SignedOutLanding.Step.route(.allowInApp)
             for (index, hop) in urls.enumerated() {
                 step = navigate(to: hop, type: index == 0 ? firstType : .other)
                 guard step == .route(.allowInApp) else { return step }
+                if index == 0 { started() }
             }
-            ended()
+            if let last = urls.last { committed(at: last) }
             return step
         }
     }
@@ -178,6 +184,56 @@ final class SignedOutLandingTests: XCTestCase {
         XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
     }
 
+    /// A sign-in that started on a sign-in step and ended on the view's
+    /// surface is a load that worked, so a later expiry gets its rescue.
+    func testSigningInAfterARescueReArmsIt() {
+        let landing = url("https://www.google.com/gmail/about/")
+        var tab = Tab(.mail)
+        XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/"), landing]), .rescue(mailSignIn))
+        XCTAssertEqual(tab.load([mailSignIn, url("https://accounts.google.com/v3/signin/identifier")]), .route(.allowInApp))
+        XCTAssertEqual(tab.load([
+            url("https://accounts.google.com/v3/signin/challenge/pwd"),
+            url("https://mail.google.com/mail/u/0/")
+        ]), .route(.allowInApp))
+        XCTAssertFalse(tab.state.spent)
+        XCTAssertEqual(tab.load([
+            url("https://accounts.google.com/ServiceLogin?service=mail&passive=true"),
+            landing
+        ]), .rescue(mailSignIn))
+    }
+
+    // MARK: - Chains WebKit started
+
+    /// A same-document navigation is decided but never starts, commits or
+    /// fails (measured 2026-12-11). It must not leave a chain that a later
+    /// scripted navigation passes for a redirect of.
+    func testASameDocumentNavigationOnTheSurfaceLeavesNoChainBehind() {
+        for type in [WKNavigationType.other, .linkActivated] {
+            var tab = Tab(.mail)
+            XCTAssertEqual(tab.load([url("https://mail.google.com/mail/u/0/")]), .route(.allowInApp))
+            XCTAssertEqual(tab.navigate(to: url("https://mail.google.com/mail/u/0/#inbox"), type: type), .route(.allowInApp))
+            XCTAssertNil(tab.state.chain)
+            for link in ["https://docs.google.com/document/d/abc/edit", "https://myaccount.google.com/"] {
+                let target = url(link)
+                XCTAssertEqual(tab.navigate(to: target), .route(.openExternally(target)), link)
+            }
+        }
+    }
+
+    /// A redirect continues only a chain WebKit started; a decided navigation
+    /// that never started is not one.
+    func testARedirectContinuesOnlyAStartedChain() {
+        let landing = url("https://workspace.google.com/intl/en-US/products/calendar/")
+        var unstarted = Tab(.calendar)
+        XCTAssertEqual(unstarted.navigate(to: url("https://calendar.google.com/calendar/u/0/r")), .route(.allowInApp))
+        XCTAssertEqual(unstarted.navigate(to: landing), .route(.openExternally(landing)))
+
+        var started = Tab(.calendar)
+        XCTAssertEqual(started.navigate(to: url("https://calendar.google.com/calendar/u/0/r")), .route(.allowInApp))
+        started.started()
+        XCTAssertEqual(started.navigate(to: landing), .rescue(calendarSignIn))
+    }
+
     // MARK: - Unchanged
 
     /// A Google link clicked on a signed-in surface is the browser's, whatever
@@ -203,6 +259,7 @@ final class SignedOutLandingTests: XCTestCase {
         // A click that goes through the sign-in chain on its way out.
         XCTAssertEqual(tab.navigate(to: url("https://accounts.google.com/ServiceLogin?continue=https://myaccount.google.com/"),
                                     type: .linkActivated), .route(.allowInApp))
+        tab.started()
         let account = url("https://myaccount.google.com/")
         XCTAssertEqual(tab.navigate(to: account), .route(.openExternally(account)))
     }
