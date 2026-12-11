@@ -18,7 +18,9 @@ set -uo pipefail
 APP="${1:-build/MailSpace.app}"
 SELFTEST_APP="${2:-build/MailSpace-SelfTest.app}"
 APP_ABS="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
-SELFTEST_ABS="$(cd "$(dirname "$SELFTEST_APP")" && pwd)/$(basename "$SELFTEST_APP")"
+# Physical path (`pwd -P`): `running_instances` compares it with the executable
+# path `ps` reports, which has every symlink resolved.
+SELFTEST_ABS="$(cd "$(dirname "$SELFTEST_APP")" && pwd -P)/$(basename "$SELFTEST_APP")"
 BIN="$SELFTEST_ABS/Contents/MacOS/MailSpace"
 REAL_BUNDLE_ID="com.vitalii.MailSpace"
 SELFTEST_BUNDLE_ID="com.vitalii.MailSpace.SelfTest"
@@ -56,12 +58,33 @@ run_with_timeout() {
   fi
 }
 
+# Pids of the processes whose executable is exactly $BIN. `pgrep -f` alone also
+# matches every process whose command line merely mentions the path — a shell,
+# an editor, an agent — so each candidate's executable is compared to $BIN, and
+# this script's own process is never counted.
+running_instances() {
+  local pid
+  for pid in $(pgrep -f -- "$BIN"); do
+    [ "$pid" = "$$" ] && continue
+    [ "$(ps -o comm= -p "$pid" 2>/dev/null)" = "$BIN" ] && echo "$pid"
+  done
+}
+
 # Nothing in this script may pass because of an instance left over from an
-# earlier run or a manual launch.
-kill_existing_instances() {
-  pkill -f "$BIN" 2>/dev/null && sleep 2
-  pkill -9 -f "$BIN" 2>/dev/null
-  return 0
+# earlier run or a manual launch. Such an instance is detected and the run
+# stops; it is never killed. This script did not start that process, so it has
+# no pid of its own to end, and a kill by name or command-line pattern also hits
+# every process whose command line merely contains the path — one such call on
+# this Mac once ended dozens of unrelated sessions. Quitting it is the person's
+# call.
+refuse_existing_instances() {
+  local pids
+  pids="$(running_instances | tr '\n' ' ')"
+  [ -z "$pids" ] && return 0
+  echo "  FAIL an instance of $BIN is already running (pid ${pids% })"
+  echo "smoke: quit that instance and run again — this script does not end processes it did not start."
+  echo "smoke: FAIL"
+  exit 1
 }
 
 echo "smoke: app       $APP_ABS"
@@ -77,6 +100,9 @@ if [ "$SELFTEST_ID" != "$SELFTEST_BUNDLE_ID" ]; then
   exit 1
 fi
 pass "self-test bundle identifier is $SELFTEST_ID"
+# The probes below run the self-test binary too; a leftover instance must stop
+# the run before any of them, not only before the launch check.
+refuse_existing_instances
 
 # 1. Bundle layout
 for path in \
@@ -403,24 +429,32 @@ fi
 #    process stays alive, then quit it. Same binary and same Info.plist keys as
 #    the app, minus the identity — so this proves the assembled bundle launches
 #    without putting the user's notification permission anywhere near the run.
-kill_existing_instances
-if pgrep -f "$BIN" >/dev/null; then
-  fail "a prior instance of $BIN would not quit; launch check skipped"
+#    `open` hands the launch to LaunchServices, so `$!` holds no pid here. No
+#    instance ran before `open` (checked just above), so the one running now is
+#    the one this script started: its pid is recorded once, and it is the only
+#    pid this check ever ends. `-n` launches this bundle even when a copy with
+#    the same identifier runs from another path; without it LaunchServices
+#    activates that copy and nothing of ours starts. Two instances of this path
+#    mean another run started one meanwhile: no pid is known to be ours, so
+#    none is ended.
+refuse_existing_instances
+open -n "$SELFTEST_ABS"
+sleep 5
+PIDS="$(running_instances)"
+PID="$(printf '%s\n' "$PIDS" | head -1)"
+if [ -z "$PID" ]; then
+  fail "bundle did not stay alive after launch"
+elif [ "$(printf '%s\n' "$PIDS" | wc -l | tr -d ' ')" != "1" ]; then
+  fail "more than one instance of $BIN after launch (pids $(echo $PIDS)); none ended — quit them by hand"
 else
-  open "$SELFTEST_ABS"
-  sleep 5
-  PID="$(pgrep -f "$BIN" | head -1)"
-  if [ -n "$PID" ]; then
-    pass "bundle launched and stayed alive 5s (pid $PID)"
-    kill "$PID" 2>/dev/null
-    sleep 2
-    if pgrep -f "$BIN" >/dev/null; then
-      pkill -9 -f "$BIN" 2>/dev/null
-    fi
-    pass "bundle quit cleanly"
-  else
-    fail "bundle did not stay alive after launch"
+  pass "bundle launched and stayed alive 5s (pid $PID)"
+  kill "$PID" 2>/dev/null
+  sleep 2
+  # Still the same executable, not a pid reused in those two seconds.
+  if [ "$(ps -o comm= -p "$PID" 2>/dev/null)" = "$BIN" ]; then
+    kill -9 "$PID" 2>/dev/null
   fi
+  pass "bundle quit cleanly"
 fi
 
 echo

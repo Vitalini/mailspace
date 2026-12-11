@@ -729,6 +729,25 @@ enum RecycleDecision {
         guard let delay = retryDelay(afterFailures: attempt) else { return .giveUp }
         return .retry(after: delay, attempt: attempt)
     }
+
+    /// Whether a failed navigation was cancelled rather than failed.
+    ///
+    /// `-999`: another navigation replaced this one and reports its own
+    /// outcome. WebKit's `102`: the navigation policy cancelled it on purpose,
+    /// as it does when a sign-in redirect is handed to the browser. Retrying
+    /// either would fight the navigation that won, or open the browser again.
+    static func isCancellation(_ error: Error) -> Bool {
+        let error = error as NSError
+        return (error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled)
+            || isPolicyCancellation(error)
+    }
+
+    /// WebKit's `102` alone: cancelled by the navigation policy, with no other
+    /// navigation taking its place.
+    static func isPolicyCancellation(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == "WebKitErrorDomain" && error.code == 102
+    }
 }
 
 /// What the recycler needs of the app around it.
@@ -939,15 +958,20 @@ final class TabRecycler {
         refreshDeadAccounts()
     }
 
-    /// A recycle load that failed.
+    /// A main-frame load that failed: a recycle's, a first load's, or one the
+    /// app handed over with `watchLoad`.
     ///
     /// Keyed on the aim rather than on the busy flag, so the 60 s self-release
     /// of `recycling` cannot race the 60 s `URLRequest` timeout and swallow the
     /// whole ladder. A rung is spent only when the network was up; otherwise
     /// the attempt is re-armed for free, which is what makes an outage
     /// survivable however long it lasts.
-    func webViewDidFail(_ webView: WKWebView) {
-        guard let url = recycleTarget[webView] else { return }
+    func webViewDidFail(_ webView: WKWebView, error: Error? = nil) {
+        if let error, RecycleDecision.isCancellation(error) {
+            if RecycleDecision.isPolicyCancellation(error) { policyCancelledLoad(in: webView) }
+            return
+        }
+        guard let url = recycleTarget[webView] ?? adoptFirstLoad(webView) else { return }
         guard !retryArmed.contains(webView) else { return }
         recycling.remove(webView)
 
@@ -960,29 +984,68 @@ final class TabRecycler {
         switch action {
         case .waitForNetwork(let delay):
             Log.info(
-                "recycle load failed with no network to load onto; "
+                "tab load failed with no network to load onto; "
                 + "retrying in \(Int(delay))s without spending an attempt"
             )
-            armRetry(webView, to: url, after: delay)
+            armRetry(webView, after: delay)
 
         case .retry(let delay, let attempt):
             failures[webView] = attempt
-            Log.info("recycle load failed (attempt \(attempt) of \(RecycleDecision.maximumFailures)); retrying in \(Int(delay))s")
-            armRetry(webView, to: url, after: delay)
+            Log.info("tab load failed (attempt \(attempt) of \(RecycleDecision.maximumFailures)); retrying in \(Int(delay))s")
+            armRetry(webView, after: delay)
 
         case .giveUp:
             giveUp(on: webView, target: url)
         }
     }
 
-    private func armRetry(_ webView: WKWebView, to url: URL, after delay: TimeInterval) {
+    /// A tab that has never committed a page has nothing to lose and nothing
+    /// to show, so a failed load there is the app's to retry, whoever issued
+    /// it: the launch, an account edit, a crash recovery. Only a recycle used
+    /// to set an aim, so a first load that failed before the network was up —
+    /// the login-item launch after a reboot — left the tab white for good.
+    private func adoptFirstLoad(_ webView: WKWebView) -> URL? {
+        guard lastCommittedAt[webView] == nil,
+              let target = host?.recycleTargets().first(where: { $0.webView === webView })
+        else { return nil }
+        recycleTarget[webView] = target.view.url
+        return target.view.url
+    }
+
+    /// The navigation policy cancelled the app's own load: it handed it to the
+    /// browser, or turned it into a download. No other load follows, so a kept
+    /// aim would own the tab for good — no retry, no pill, and the recycler
+    /// skipping it as awaiting one. A retry would open the browser again, so
+    /// the ladder ends here: a tab with no page gets the pill, and a tab that
+    /// still shows its page keeps it and is let go.
+    private func policyCancelledLoad(in webView: WKWebView) {
+        guard let url = recycleTarget[webView], !retryArmed.contains(webView) else { return }
+        recycling.remove(webView)
+        guard webView.backForwardList.currentItem == nil else {
+            recycleTarget.removeValue(forKey: webView)
+            failures.removeValue(forKey: webView)
+            Log.info("a tab load was cancelled by the navigation policy; the tab keeps its page")
+            return
+        }
+        giveUp(on: webView, target: url, cause: "was cancelled by the navigation policy")
+    }
+
+    /// The app issued a load of its own into a tab that already shows a page —
+    /// the re-navigation of a signed-out tab. Puts it on the same ladder; a
+    /// commit takes it off again.
+    func watchLoad(_ webView: WKWebView, aimedAt url: URL) {
+        recycleTarget[webView] = url
+        failures.removeValue(forKey: webView)
+    }
+
+    private func armRetry(_ webView: WKWebView, after delay: TimeInterval) {
         retryArmed.insert(webView)
         schedule(delay) { [weak self, weak webView] in
             guard let self, let webView else { return }
             self.retryArmed.remove(webView)
             // The aim is cleared by a settle, so a load that succeeded while
             // this was pending must not be re-issued on top of it.
-            guard self.recycleTarget[webView] != nil else { return }
+            guard let url = self.recycleTarget[webView] else { return }
             self.attemptLoad(webView, to: url)
         }
     }
@@ -993,18 +1056,34 @@ final class TabRecycler {
         // as long as it lasts, and it puts *nothing* on the wire — one timer
         // every 30 s per waiting tab, and the first pass that finds the network
         // up is the one that loads.
-        guard host?.reachability == .up else {
-            armRetry(webView, to: url, after: RecycleDecision.retryDelay(afterFailures: 1) ?? 30)
+        guard let host, host.reachability == .up else {
+            armRetry(webView, after: RecycleDecision.retryDelay(afterFailures: 1) ?? 30)
             return
         }
-        recycling.insert(webView)
-        load(webView, url)
-        armBusyRelease(for: webView)
+        // G18. A failed load leaves the page it replaced on screen, and someone
+        // may have started typing into it since. A blank webview answers "no
+        // editor" and loads.
+        host.editorState(in: webView) { [weak self, weak webView] state in
+            guard let self, let webView, self.recycleTarget[webView] == url else { return }
+            guard !RecycleDecision.hasLiveEditor(state) else {
+                self.recycleTarget.removeValue(forKey: webView)
+                self.failures.removeValue(forKey: webView)
+                Log.info("a tab load retry found a live editor in the page; leaving the page as it is")
+                return
+            }
+            self.recycling.insert(webView)
+            self.load(webView, url)
+            self.armBusyRelease(for: webView)
+        }
     }
 
     /// The ladder is spent. The tab is not abandoned — it is handed to the
     /// existing stall-recovery path *and* made visible.
-    private func giveUp(on webView: WKWebView, target url: URL) {
+    private func giveUp(
+        on webView: WKWebView,
+        target url: URL,
+        cause: String = "failed \(RecycleDecision.maximumFailures) times with the network up"
+    ) {
         failures.removeValue(forKey: webView)
         retryArmed.remove(webView)
         deadTargets[webView] = url
@@ -1014,7 +1093,7 @@ final class TabRecycler {
         // WebContent process *termination*, and a navigation failure is not one.
         host?.markRecycleStalled(webView, target: url)
         Log.error(
-            "recycle load failed \(RecycleDecision.maximumFailures) times with the network up; "
+            "tab load \(cause); "
             + "\(url.host ?? "the tab") is not loading. Its tab is marked and will retry when the "
             + "network comes back or when you select it."
         )
@@ -1218,7 +1297,7 @@ final class TabRecycler {
         let previous = lastSeenReachability
         lastSeenReachability = current
         // The first sample is not an edge. A tab can only be dead after a
-        // recycle has already failed its way down the ladder, so there is
+        // load has already failed its way down the ladder, so there is
         // always an earlier sample by the time this can matter.
         guard let previous, RecycleDecision.networkCameBack(from: previous, to: current) else { return }
         // The floor and the "is it actually up" test both live in
