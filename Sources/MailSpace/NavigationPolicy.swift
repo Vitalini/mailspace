@@ -790,6 +790,195 @@ enum SSOEscort {
     }
 }
 
+/// What a signed-out tab does when Google bounces its own load to a marketing
+/// page instead of the sign-in form.
+///
+/// Measured 2026-12-11 on an empty data store: `calendar.google.com/calendar/u/0/r`
+/// redirects to `accounts.google.com/ServiceLogin?passive=…`, and a *passive*
+/// sign-in with no session redirects again, to
+/// `workspace.google.com/intl/…/products/calendar`. That page is neither a
+/// sign-in step nor an app surface, so `LinkRouter` handed it to the browser
+/// and cancelled the load. The tab never committed anything and stayed white,
+/// and the browser offered a "Sign in" that signed in the browser, not the
+/// account. Every signed-out load ends that way once Google bounces it: a
+/// fresh install, an expired session, the "click to sign in" re-navigation.
+///
+/// The bounce is replaced by Google's *interactive* sign-in for the view
+/// (`signInURL`), loaded in the tab. `isInApp` is not widened: the marketing
+/// page itself still never renders here, and a link the user clicks still
+/// goes to the browser. Three things keep the rescue narrow:
+///
+/// - **The tab's own load.** The navigation chain must have started on the
+///   view's own surface or on a sign-in step, and not with a click. A page the
+///   signed-in surface navigates to directly is not a bounce, and a click is
+///   the user asking for the browser — even one that passes through
+///   `accounts.google.com` on the way out.
+/// - **A Google page.** A foreign host is the browser's, or `SSOEscort`'s.
+/// - **Once per load attempt, and not too often.** A rescue is spent until a
+///   new chain starts on the view's own surface or the tab commits there. A
+///   server redirect never starts a chain, so a bounced rescue gets today's
+///   hand-off rather than a redirect loop. A commit on the surface re-arms it,
+///   so a Google that committed the surface and bounced again each time could
+///   still cycle; `rescueSpacing` caps that at one rescue per tab per spacing.
+///
+/// Pure logic; `NavigationPolicy` keeps one `State` per account webview.
+enum SignedOutLanding {
+    /// One main-frame navigation and its server redirects.
+    struct Chain: Equatable {
+        /// The request the chain started with.
+        var start: URL
+        /// Whether a click started it.
+        var byClick: Bool
+    }
+
+    /// One account webview's memory between navigation callbacks.
+    struct State: Equatable {
+        /// The main-frame chain in flight, if any: one WebKit has started.
+        var chain: Chain?
+        /// The chain the last allowed navigation would start. It becomes
+        /// `chain` only when WebKit starts a provisional navigation for it. A
+        /// same-document navigation (`location.hash`, a `#` link) is decided
+        /// too, but never starts, commits or fails, so promoting it at decide
+        /// time left a chain in flight that a later scripted navigation was
+        /// mistaken for a redirect of (measured 2026-12-11).
+        var pending: Chain?
+        /// A rescue was issued in this load attempt.
+        var spent = false
+        /// When the last rescue was issued; see `rescueSpacing`.
+        var lastRescueAt: Date?
+    }
+
+    /// The least time between two rescues of one tab. Long enough that a
+    /// re-armed rescue cannot spin, short enough that the next real load
+    /// attempt (a recycle, "click to sign in") is rescued again.
+    static let rescueSpacing: TimeInterval = 30
+
+    /// Which failure is the rescued bounce's own cancellation.
+    ///
+    /// WebKit reports the cancelled bounce as `102` on the bounce's own
+    /// `WKNavigation`, after the rescue load has started (measured 2026-12-11,
+    /// `nav-probe`). Matching that object, not "a rescue is pending", keeps the
+    /// mark from swallowing the rescue load's own `102`, and keeps another
+    /// failure from using the mark up before the bounce's `102` arrives.
+    /// Navigations are held strongly, so `===` never matches a reused address.
+    struct Bounce<Navigation: AnyObject> {
+        /// The provisional navigation WebKit last started.
+        private(set) var current: Navigation?
+        /// The navigation the rescue cancelled, until its failure arrives.
+        private(set) var cancelled: Navigation?
+
+        init() {}
+
+        mutating func started(_ navigation: Navigation?) {
+            current = navigation
+        }
+
+        /// The rescue cancelled the navigation in flight.
+        mutating func rescued() {
+            cancelled = current
+        }
+
+        /// Whether this failure is the rescue's own cancellation, which neither
+        /// the landing chain nor the recycler must hear of.
+        mutating func swallows(_ navigation: Navigation?, isPolicyCancellation: Bool) -> Bool {
+            guard let navigation, navigation === cancelled else { return false }
+            cancelled = nil
+            return isPolicyCancellation
+        }
+    }
+
+    enum Step: Equatable {
+        /// The routing decision stands.
+        case route(LinkRouter.Destination)
+        /// Cancel this navigation and load this URL in the tab instead.
+        case rescue(URL)
+    }
+
+    /// Google's interactive sign-in for a view, continuing to the view. No
+    /// `passive` parameter: a passive sign-in without a session is exactly
+    /// what bounces to the marketing page.
+    static func signInURL(for view: AccountView) -> URL {
+        let service: String
+        switch view {
+        case .mail: service = "mail"
+        case .calendar: service = "cl"
+        }
+        // Encoded by hand, like `forBrowser`: `URLQueryItem` leaves `:` and
+        // `/` alone, and the measured URL encodes them.
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let target = view.url.absoluteString
+        let encoded = target.addingPercentEncoding(withAllowedCharacters: allowed) ?? target
+        return URL(string: "https://accounts.google.com/ServiceLogin?service=\(service)&continue=\(encoded)")!
+    }
+
+    /// The decision for one main-frame navigation of an account tab.
+    ///
+    /// Only `.other` can be a server redirect, so any other navigation type
+    /// starts a new chain, and so does any navigation with no started chain in
+    /// flight. A new chain waits in `pending` until `started`.
+    static func decide(
+        _ state: inout State,
+        requested: URL,
+        navigationType: WKNavigationType,
+        view: AccountView,
+        routed: LinkRouter.Destination,
+        now: Date
+    ) -> Step {
+        let chain: Chain
+        if let inFlight = state.chain, navigationType == .other {
+            chain = inFlight
+            // Anything but "stay" cancels the navigation, and the chain with it.
+            if routed != .allowInApp { state.chain = nil }
+            // A redirect never starts. If WebKit does start this one, it was a
+            // new load (the app's own `load` is `.other` too), and the chain
+            // is the one it starts, not the one it replaced.
+            state.pending = routed == .allowInApp ? Chain(start: requested, byClick: false) : nil
+        } else {
+            chain = Chain(start: requested, byClick: navigationType == .linkActivated)
+            if AuthSurface.isSignedIn(requested, for: view) { state.spent = false }
+            state.chain = nil
+            state.pending = routed == .allowInApp ? chain : nil
+        }
+
+        guard case .openExternally(let leaving) = routed,
+              !state.spent, isBounce(leaving, chain: chain, view: view),
+              state.lastRescueAt.map({ now.timeIntervalSince($0) >= rescueSpacing }) ?? true
+        else { return .route(routed) }
+        state.spent = true
+        state.lastRescueAt = now
+        return .rescue(signInURL(for: view))
+    }
+
+    /// WebKit started a provisional navigation: the one last decided. Its
+    /// server redirects are now this chain's.
+    static func started(_ state: inout State) {
+        state.chain = state.pending
+        state.pending = nil
+    }
+
+    /// The chain ended: it failed or became a download.
+    static func ended(_ state: inout State) {
+        state.chain = nil
+    }
+
+    /// The chain committed. Landing on the view's signed-in surface is a load
+    /// that worked, so the next bounce gets a rescue again — even when the
+    /// sign-in that led here started on a sign-in step rather than the surface.
+    static func committed(_ state: inout State, at url: URL?, view: AccountView) {
+        state.chain = nil
+        if let url, AuthSurface.isSignedIn(url, for: view) { state.spent = false }
+    }
+
+    private static func isBounce(_ leaving: URL, chain: Chain, view: AccountView) -> Bool {
+        guard !chain.byClick, LinkRouter.isGoogleProperty(leaving) else { return false }
+        switch AuthSurface.classify(chain.start) {
+        case .signIn: return true
+        case .app(let surface): return surface == view
+        case .other: return false
+        }
+    }
+}
+
 /// A set of objects held weakly and compared by identity.
 ///
 /// `ObjectIdentifier` alone is not enough to remember "this webview went
@@ -934,6 +1123,14 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     /// `AccountStore`, and this object only ever sees data stores.
     var accountEmail: ((UUID) -> String?)?
 
+    /// Which view an account tab's webview hosts; `nil` for a popup. Only an
+    /// account tab is rescued from a signed-out landing (`SignedOutLanding`).
+    var viewOf: ((WKWebView) -> AccountView?)?
+
+    /// Fires when a signed-out landing is replaced by the sign-in page, with
+    /// the load just issued, so the recycler can aim it like any other load.
+    var onSignedOutRescue: ((WKWebView, URL) -> Void)?
+
     /// How a popup window is put on screen. The same seam as `Log.sink` and
     /// `TabRecycler.schedule`, and for the same reason: a self-test probe drives
     /// the real popup path, and no repository command may draw a window on
@@ -1028,6 +1225,13 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     /// Live `SSOEscort` passes: the only thing that lets a foreign page take
     /// over an account webview's main frame.
     private var escorts = WeakObjectMap<WKWebView, SSOEscort.Pass>()
+    /// Each account tab's `SignedOutLanding` memory: the chain in flight and
+    /// whether this load attempt has had its rescue.
+    private var landings = WeakObjectMap<WKWebView, SignedOutLanding.State>()
+    /// Each account tab's last started navigation and the one a rescue
+    /// cancelled, so that cancellation's `102` never reaches the recycler; see
+    /// `SignedOutLanding.Bounce`.
+    private var bounces = WeakObjectMap<WKWebView, SignedOutLanding.Bounce<WKNavigation>>()
     /// Webviews the crash throttle has stopped reloading. Held so the tab has a
     /// way back: without one, three terminations left it blank until the app
     /// was restarted.
@@ -1135,6 +1339,38 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             isMainFrameTarget: isMainFrameTarget,
             isSSOEscorted: isSSOEscorted
         )
+
+        // `targetFrame` non-nil: a new window is not this tab's own navigation.
+        if navigationAction.targetFrame?.isMainFrame == true, let view = viewOf?(webView) {
+            var state = landings[webView] ?? SignedOutLanding.State()
+            let step = SignedOutLanding.decide(
+                &state,
+                requested: requested,
+                navigationType: navigationAction.navigationType,
+                view: view,
+                routed: decision,
+                now: Date()
+            )
+            landings[webView] = state
+            if case .rescue(let signIn) = step {
+                Log.info(
+                    "a signed-out \(view.displayName) tab was sent to \(requested.host ?? "a Google page"); "
+                        + "loading Google's sign-in page in the tab instead"
+                )
+                var bounce = bounces[webView] ?? SignedOutLanding.Bounce()
+                bounce.rescued()
+                bounces[webView] = bounce
+                decisionHandler(.cancel)
+                // Never load from inside the webview's own policy callback.
+                DispatchQueue.main.async { [weak self, weak webView] in
+                    // A tab discarded in the meantime has no `landings` entry.
+                    guard let self, let webView, self.landings[webView] != nil else { return }
+                    webView.load(URLRequest(url: signIn))
+                    self.onSignedOutRescue?(webView, signIn)
+                }
+                return
+            }
+        }
 
         switch decision {
         case .allowInApp:
@@ -1292,6 +1528,7 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     /// on, so removing that account can stop it.
     private func adopt(_ download: WKDownload, from webView: WKWebView) {
         download.delegate = self
+        landingChainEnded(webView)
         downloads[ObjectIdentifier(download)] = ActiveDownload(
             download: download,
             accountId: webView.configuration.websiteDataStore.identifier
@@ -1319,18 +1556,51 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         // The off-Google pass is kept separately and on much stricter terms;
         // see `SSOEscort`.
         escorts[webView] = SSOEscort.afterCommit(escorts[webView], of: webView.url, now: Date())
+        if var state = landings[webView], let view = viewOf?(webView) {
+            SignedOutLanding.committed(&state, at: webView.url, view: view)
+            landings[webView] = state
+        }
         onDidCommit?(webView)
+    }
+
+    /// The navigation `decidePolicyFor` last allowed has really started; see
+    /// `SignedOutLanding.State.pending`.
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard var state = landings[webView] else { return }
+        SignedOutLanding.started(&state)
+        landings[webView] = state
+        var bounce = bounces[webView] ?? SignedOutLanding.Bounce()
+        bounce.started(navigation)
+        bounces[webView] = bounce
     }
 
     /// A main-frame navigation that never arrived. Neither of these existed
     /// before; the recycler needs them so a failed rebuild retries twice and
     /// then stops, rather than leaving the tab blank or looping.
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        onNavigationFailed?(webView, error)
+        navigationFailed(webView, navigation: navigation, error: error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(webView, navigation: navigation, error: error)
+    }
+
+    private func navigationFailed(_ webView: WKWebView, navigation: WKNavigation?, error: Error) {
+        // The rescued bounce's own `102` arrives after the rescue load was
+        // issued: it must not end that load's chain or reach the recycler.
+        if var bounce = bounces[webView] {
+            let swallowed = bounce.swallows(navigation, isPolicyCancellation: RecycleDecision.isPolicyCancellation(error))
+            bounces[webView] = bounce
+            if swallowed { return }
+        }
+        landingChainEnded(webView)
         onNavigationFailed?(webView, error)
+    }
+
+    private func landingChainEnded(_ webView: WKWebView) {
+        guard var state = landings[webView] else { return }
+        SignedOutLanding.ended(&state)
+        landings[webView] = state
     }
 
     /// A `302` inside a navigation the pass already authorised is that same
@@ -1561,6 +1831,8 @@ final class NavigationPolicy: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         stalled.remove(webView)
         sawSignIn.remove(webView)
         escorts.removeValue(forKey: webView)
+        landings.removeValue(forKey: webView)
+        bounces.removeValue(forKey: webView)
         lastOpenPanelAt.removeValue(forKey: webView)
         onWebViewDiscarded?(webView)
     }
