@@ -139,14 +139,15 @@ final class AccountSession {
     /// an unsent draft lives, and skipping it is also what stops this from
     /// looping: the test for "needs bringing back" is the same test that says
     /// sign-in is done.
+    ///
     /// Returns the loads it issued, so the caller can retry one that fails.
-    @discardableResult
     func reloadSignedOutViews() -> [(WKWebView, URL)] {
-        views.filter { view, webView in !AuthSurface.isSignedIn(webView.url, for: view) }
-            .map { view, webView in
-                webView.load(URLRequest(url: view.url))
-                return (webView, view.url)
-            }
+        var issued: [(WKWebView, URL)] = []
+        for (view, webView) in views where !AuthSurface.isSignedIn(webView.url, for: view) {
+            webView.load(URLRequest(url: view.url))
+            issued.append((webView, view.url))
+        }
+        return issued
     }
 
     /// Replaces one view's webview with a fresh one on the same configuration,
