@@ -1774,6 +1774,24 @@ final class TabRecyclerDriverTests: XCTestCase {
         XCTAssertEqual(scheduled.map(\.delay), [30])
     }
 
+    /// The policy cancelling the app's own load into a blank tab ends the
+    /// ladder on the pill, not on a white tab the recycler skips for good. A
+    /// `-999` keeps the aim: the navigation that replaced it reports its own
+    /// outcome.
+    func testAPolicyCancelledLoadIntoABlankTabShowsThePillWithoutARetry() {
+        let tab = addBlankTab("work", slot: 0)
+        recycler.watchLoad(tab, aimedAt: AccountView.mail.url)
+
+        recycler.webViewDidFail(tab, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        XCTAssertEqual(recycler.outstandingTarget(for: tab), AccountView.mail.url, "-999 keeps the aim")
+        XCTAssertFalse(recycler.hasFailedLoad(tab))
+
+        recycler.webViewDidFail(tab, error: NSError(domain: "WebKitErrorDomain", code: 102))
+        XCTAssertEqual(scheduled.map(\.delay), [], "a retry would open the browser again")
+        XCTAssertTrue(recycler.hasFailedLoad(tab))
+        XCTAssertEqual(host.markedStalled, [AccountView.mail.url], "handed to the click-to-retry path")
+    }
+
     /// The app's own re-navigation of a tab that still shows a page — a
     /// signed-out inbox — is retried, but never over an editor with work in it.
     func testARetryIntoATabWithALiveEditorIsDropped() {

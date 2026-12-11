@@ -18,7 +18,9 @@ set -uo pipefail
 APP="${1:-build/MailSpace.app}"
 SELFTEST_APP="${2:-build/MailSpace-SelfTest.app}"
 APP_ABS="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
-SELFTEST_ABS="$(cd "$(dirname "$SELFTEST_APP")" && pwd)/$(basename "$SELFTEST_APP")"
+# Physical path (`pwd -P`): `running_instances` compares it with the executable
+# path `ps` reports, which has every symlink resolved.
+SELFTEST_ABS="$(cd "$(dirname "$SELFTEST_APP")" && pwd -P)/$(basename "$SELFTEST_APP")"
 BIN="$SELFTEST_ABS/Contents/MacOS/MailSpace"
 REAL_BUNDLE_ID="com.vitalii.MailSpace"
 SELFTEST_BUNDLE_ID="com.vitalii.MailSpace.SelfTest"
@@ -430,21 +432,29 @@ fi
 #    `open` hands the launch to LaunchServices, so `$!` holds no pid here. No
 #    instance ran before `open` (checked just above), so the one running now is
 #    the one this script started: its pid is recorded once, and it is the only
-#    pid this check ever ends.
+#    pid this check ever ends. `-n` launches this bundle even when a copy with
+#    the same identifier runs from another path; without it LaunchServices
+#    activates that copy and nothing of ours starts. Two instances of this path
+#    mean another run started one meanwhile: no pid is known to be ours, so
+#    none is ended.
 refuse_existing_instances
-open "$SELFTEST_ABS"
+open -n "$SELFTEST_ABS"
 sleep 5
-PID="$(running_instances | head -1)"
-if [ -n "$PID" ]; then
+PIDS="$(running_instances)"
+PID="$(printf '%s\n' "$PIDS" | head -1)"
+if [ -z "$PID" ]; then
+  fail "bundle did not stay alive after launch"
+elif [ "$(printf '%s\n' "$PIDS" | wc -l | tr -d ' ')" != "1" ]; then
+  fail "more than one instance of $BIN after launch (pids $(echo $PIDS)); none ended — quit them by hand"
+else
   pass "bundle launched and stayed alive 5s (pid $PID)"
   kill "$PID" 2>/dev/null
   sleep 2
-  if kill -0 "$PID" 2>/dev/null; then
+  # Still the same executable, not a pid reused in those two seconds.
+  if [ "$(ps -o comm= -p "$PID" 2>/dev/null)" = "$BIN" ]; then
     kill -9 "$PID" 2>/dev/null
   fi
   pass "bundle quit cleanly"
-else
-  fail "bundle did not stay alive after launch"
 fi
 
 echo
