@@ -150,8 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         tabRecycler.host = self
         navigationPolicy.onDidCommit = { [weak self] webView in self?.webViewDidCommit(webView) }
         navigationPolicy.onDidFinish = { [weak self] webView in self?.webViewDidFinish(webView) }
-        navigationPolicy.onNavigationFailed = { [weak self] webView, _ in
-            self?.tabRecycler.webViewDidFail(webView)
+        navigationPolicy.onNavigationFailed = { [weak self] webView, error in
+            self?.tabRecycler.webViewDidFail(webView, error: error)
         }
         navigationPolicy.onWebViewDiscarded = { [weak self] webView in
             guard let self else { return }
@@ -435,6 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             ) else { return }
             Log.info("signed-out account selected; re-navigating its mail tab to the sign-in page")
             webView.load(URLRequest(url: view.url))
+            self.tabRecycler.watchLoad(webView, aimedAt: view.url)
         }
     }
 
@@ -1244,7 +1245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// only need re-navigating — the ones still sitting on a signed-out page.
     private func signInCompleted(_ accountId: UUID) {
         guard let session = sessions[accountId] else { return }
-        session.reloadSignedOutViews()
+        for (webView, url) in session.reloadSignedOutViews() {
+            tabRecycler.watchLoad(webView, aimedAt: url)
+        }
         // The badge poll fetches from inside the mail webview, so it has to
         // wait for the signed-in page to be the one it runs in; a poll fired
         // now would still be in the signed-out origin and come back empty.

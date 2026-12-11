@@ -10,6 +10,12 @@ a wrapped line belongs to the bullet above it, here and in the update window.
 
 ## [Unreleased]
 
+### Fixed
+- **A tab that opens before the network is up loads once it is.** After a
+  restart, MailSpace could open before the Mac was online and leave its tabs
+  white until you chose Reload Tab. A tab whose load fails now retries on its
+  own, and shows "not loading" if it still cannot get through.
+
 ## [1.4.0] - 2026-10-15
 
 ### Added

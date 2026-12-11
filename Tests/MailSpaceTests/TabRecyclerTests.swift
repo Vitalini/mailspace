@@ -1682,6 +1682,113 @@ final class TabRecyclerDriverTests: XCTestCase {
         XCTAssertEqual(recycler.stalledAccounts, [account], "the account-level fact is still there")
     }
 
+    // MARK: - A first load that fails
+
+    /// A tab webview that has never committed a page, the state every tab is
+    /// in at launch.
+    private func addBlankTab(_ name: String, slot: Int, view: AccountView = .mail) -> WKWebView {
+        let webView = WKWebView()
+        host.targets.append(
+            TabRecycler.Target(accountId: UUID(), accountName: name, view: view, slot: slot, webView: webView)
+        )
+        host.candidates[ObjectIdentifier(webView)] =
+            RecycleDecision.Candidate(url: nil, view: view, slot: slot, committedAt: nil)
+        return webView
+    }
+
+    /// The reboot case. macOS reopens MailSpace at login before the network is
+    /// up, so the first load of every tab fails. Only a recycle used to set an
+    /// aim, so `webViewDidFail` returned at its first line: no retry, no pill,
+    /// and the tab stayed white until a manual "Reload Tab".
+    func testAFirstLoadThatFailsBeforeTheNetworkIsUpRetriesWhenItComesBack() {
+        let tab = addBlankTab("work", slot: 0)
+        host.reachability = .down
+
+        recycler.webViewDidFail(tab)
+        XCTAssertEqual(scheduled.map(\.delay), [30], "waits for the network instead of leaving the tab blank")
+
+        fireScheduled()
+        XCTAssertEqual(loads, [], "nothing on the wire while there is no network")
+        XCTAssertEqual(scheduled.map(\.delay), [30], "and armed again")
+
+        host.reachability = .up
+        fireScheduled()
+        XCTAssertEqual(loads, [AccountView.mail.url], "the tab loads its own entry point")
+        XCTAssertFalse(recycler.hasFailedLoad(tab), "the outage cost the tab nothing")
+    }
+
+    /// A first load that keeps failing with the network up ends the ladder the
+    /// way a recycle does: the pill, and a click loads the tab again.
+    func testAFirstLoadThatKeepsFailingWithTheNetworkUpShowsThePill() {
+        let tab = addBlankTab("work", slot: 0, view: .calendar)
+
+        for _ in 0...RecycleDecision.maximumFailures {
+            recycler.webViewDidFail(tab)
+            fireScheduled()
+        }
+
+        XCTAssertTrue(recycler.hasFailedLoad(tab))
+        XCTAssertEqual(host.markedStalled, [AccountView.calendar.url], "handed to the click-to-retry path")
+        XCTAssertEqual(recycler.stalledTabs.map(\.view), [.calendar], "and the tab wears the pill")
+    }
+
+    /// A load that committed while the retry was pending is not issued again.
+    func testAFirstLoadThatCommitsWhileARetryIsPendingIsNotReissued() {
+        let tab = addBlankTab("work", slot: 0)
+        recycler.webViewDidFail(tab)
+
+        recycler.webViewDidCommit(tab)
+        recycler.webViewDidSettle(tab)
+        fireScheduled()
+
+        XCTAssertEqual(loads, [])
+        XCTAssertNil(recycler.outstandingTarget(for: tab))
+    }
+
+    /// A tab that has shown a page is the user's: a link he clicked that failed
+    /// offline is not the app's load to retry.
+    func testAFailedNavigationInATabThatHasShownAPageIsNotTakenOver() {
+        let tab = addTab("work", slot: 0)
+        recycler.webViewDidFail(tab)
+        XCTAssertEqual(scheduled.map(\.delay), [])
+    }
+
+    /// A cancelled navigation is not a failure. `-999` means another navigation
+    /// replaced it and reports its own outcome; WebKit's `102` means the
+    /// navigation policy cancelled it on purpose, as it does when a sign-in
+    /// redirect is handed to the browser. A retry would open the browser again.
+    func testACancelledNavigationIsNotRetried() {
+        let tab = addBlankTab("work", slot: 0)
+        let cancellations = [
+            NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled),
+            NSError(domain: "WebKitErrorDomain", code: 102),
+        ]
+        for error in cancellations {
+            XCTAssertTrue(RecycleDecision.isCancellation(error), error.domain)
+            recycler.webViewDidFail(tab, error: error)
+        }
+        XCTAssertEqual(scheduled.map(\.delay), [])
+
+        XCTAssertFalse(RecycleDecision.isCancellation(NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)))
+        recycler.webViewDidFail(tab, error: NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet))
+        XCTAssertEqual(scheduled.map(\.delay), [30])
+    }
+
+    /// The app's own re-navigation of a tab that still shows a page — a
+    /// signed-out inbox — is retried, but never over an editor with work in it.
+    func testARetryIntoATabWithALiveEditorIsDropped() {
+        let tab = addTab("work", slot: 0)
+        recycler.watchLoad(tab, aimedAt: AccountView.mail.url)
+        recycler.webViewDidFail(tab)
+        XCTAssertEqual(scheduled.map(\.delay), [30], "the app's load is retried")
+
+        host.editorAnswer = RecycleDecision.EditorState(focused: true, dirty: 0)
+        fireScheduled()
+
+        XCTAssertEqual(loads, [], "the page has a live editor")
+        XCTAssertNil(recycler.outstandingTarget(for: tab), "and the ladder lets the tab go")
+    }
+
     /// A tab the ladder still owns is not recycled again underneath it — the
     /// second recycle would lose the URL the retry has to go back to.
     func testATabTheLadderOwnsIsNotRecycledAgain() {
